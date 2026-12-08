@@ -4,21 +4,24 @@ Serveur **Model Context Protocol (MCP)** complet permettant à un assistant IA (
 
 ## Fonctionnalités couvertes
 
-1. **Projets, Multi-plateaux & Interface Graphique**
-   - `project_new`, `project_open`, `project_save`, `project_info`
+1. **Projets, Multi-plateaux, Undo/Redo, Preflight & Interface Graphique**
+   - `project_new`, `project_open`, `project_save`, `project_info`, `project_undo`, `project_redo`, `project_preflight_check`
    - `plate_list`, `plate_create`, `plate_delete`, `plate_move_object`, `plate_set_settings`
    - `gui_launch`, `gui_open_project` (lance ElegooSlicer ou charge le `.3mf` via `WM_COPYDATA` et gère automatiquement les popups `Préréglage personnalisé` / `Customized Preset`)
-   - `gui_list_windows`, `gui_handle_dialog`, `gui_control_window`, `gui_app_config` (contrôle direct des fenêtres et boîtes de dialogue modales : focus/min/max/fermer/touches, clics boutons `OK`/`Annuler`/`Ne plus afficher`, réglage persistant `no_warn_when_modified_gcodes`)
-   - `gui_sync_status`, `gui_sync_from_live`, `gui_sync_to_live` (synchronisation bidirectionnelle avec l'instance ElegooSlicer en cours)
+   - `gui_list_windows`, `gui_handle_dialog`, `gui_control_window`, `gui_app_config`, `gui_notify`, `gui_screenshot`
+   - `gui_sync_status`, `gui_sync_from_live`, `gui_sync_to_live`, `gui_live_sync_mode` (`off` / `native` / `always` pour poussée temps réel via `slicer.*` ou `WM_COPYDATA`)
    - `gui_live_ipc_call` (appel direct sur le serveur IPC TCP d'ElegooSlicer : `printer.*`, `user.*`, et `slicer.*` sur une build issue de cette branche)
 2. **Aperçus visuels PNG (MCP ImageContent)**
    - `preview_plate` : rendu isométrique Z-buffer du plateau avec étiquettes objets et dimensions
    - `preview_object_faces` : planche 3 angles annotée (`F0`, `F1`, ...) pour visualiser les faces imprimables candidates
-3. **Objets 3D, Rotation, Modifiers, Découpe planaire & Face imprimable**
+   - `preview_gcode_layer` : rendu 2D couleur d'une couche G-code tranchée (périmètres extérieurs/intérieurs, remplissage, supports, skirt/brim, déplacements)
+3. **Objets 3D, Positionnement, Rotation, Modifiers, Découpe & Face imprimable**
    - `object_add` : import simple ou multiple (`.stl`, `.obj`, `.step`/`.stp`, `.3mf`) ou primitives (`cube`, `cylinder`, `disc`, `sphere`) avec arrangement automatique
+   - `object_move` : déplacement précis par centre de bounding-box XY (`position_mm`), translation relative (`delta_mm`), centrage plateau (`center_on_bed`), alignement coin (`front_left`/`front_right`/`back_left`/`back_right`) et rotation optionnelle
    - `object_list_faces` : détection des faces planes imprimables (aire en mm², normale, appartenance à l'enveloppe extérieure, ratio de porte-à-faux)
    - `object_lay_on_face` : poser un objet sur une face imprimable choisie (`face_id` ou normale)
    - `object_auto_orient`, `object_rotate`, `object_transform`, `object_arrange`, `object_remove`, `object_list`
+   - Primitives MCP exposées : **Tool Annotations** (`readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`), **Resources** (`elegoo://project/info`, `elegoo://project/preflight`, `elegoo://gui/windows`, `elegoo://gui/sync-status`, `elegoo://printer/status`) et **Prompts** guidés (`prepare_tpu_print`, `prepare_multicolor_canvas`, `orient_and_preflight_part`, `inspect_and_fix_slice`).
    - `object_params_get`, `object_params_set` : paramètres spécifiques par objet (FR + EN)
    - `object_parts_list`, `object_modifier_add` : volumes modificateurs (`modifier_part`), volumes négatifs (`negative_part`), renforts/bloqueurs de supports (`support_enforcer`, `support_blocker`)
    - `object_cut` : coupe planaire en Z générant des demi-maillages fermés (`both`, `lower`, `upper`, option `flip_top`)

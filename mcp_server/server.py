@@ -22,11 +22,87 @@ from .project_engine import ProjectEngine
 PROTOCOL_VERSION = "2024-11-05"
 
 
+_READONLY_TOOLS = {
+    "project_info",
+    "project_preflight_check",
+    "gui_list_windows",
+    "gui_sync_status",
+    "gui_screenshot",
+    "gui_app_config",
+    "object_list",
+    "object_list_faces",
+    "object_params_get",
+    "object_parts_list",
+    "object_layer_ranges_get",
+    "plate_list",
+    "filament_list_profiles",
+    "filament_list_slots",
+    "params_list_categories",
+    "params_search",
+    "params_get",
+    "profiles_list",
+    "preview_plate",
+    "preview_object_faces",
+    "preview_gcode_layer",
+    "printer_list",
+    "printer_status",
+    "printer_mms_info",
+    "printer_files",
+    "printer_upload_status",
+    "printer_tasks",
+    "printer_exceptions",
+}
+
+_DESTRUCTIVE_TOOLS = {
+    "object_remove",
+    "plate_delete",
+    "profile_delete_user",
+    "printer_print",
+    "printer_stop",
+    "printer_tasks_delete",
+    "printer_upload_cancel",
+    "printer_rtm_command",
+    "gui_control_window",
+    "gui_handle_dialog",
+}
+
+_OPEN_WORLD_TOOLS = {
+    "printer_list",
+    "printer_status",
+    "printer_mms_info",
+    "printer_files",
+    "printer_print",
+    "printer_upload_status",
+    "printer_upload_cancel",
+    "printer_tasks",
+    "printer_tasks_delete",
+    "printer_exceptions",
+    "printer_refresh_status",
+    "printer_pause",
+    "printer_resume",
+    "printer_stop",
+    "printer_rtm_command",
+    "filament_sync_from_printer",
+}
+
+
+def _default_annotations(name: str) -> dict[str, bool]:
+    ro = name in _READONLY_TOOLS
+    dest = name in _DESTRUCTIVE_TOOLS
+    return {
+        "readOnlyHint": ro,
+        "destructiveHint": dest and not ro,
+        "idempotentHint": ro or name in {"gui_live_sync_mode", "object_arrange", "plate_set_settings"},
+        "openWorldHint": name in _OPEN_WORLD_TOOLS,
+    }
+
+
 def _tool_def(
     name: str,
     description: str,
     properties: dict[str, Any],
     required: list[str] | None = None,
+    annotations: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -36,6 +112,7 @@ def _tool_def(
             "properties": properties,
             "required": required or [],
         },
+        "annotations": annotations or _default_annotations(name),
     }
 
 
@@ -50,8 +127,9 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
         properties: dict[str, Any],
         handler: Callable[[dict[str, Any]], Any],
         required: list[str] | None = None,
+        annotations: dict[str, Any] | None = None,
     ) -> None:
-        tools.append(_tool_def(name, description, properties, required))
+        tools.append(_tool_def(name, description, properties, required, annotations=annotations))
         handlers[name] = handler
 
     # ---- Project & GUI ----
@@ -95,6 +173,36 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
         "Inspect the active .3mf project: bed size, active profiles, filament slots, and objects.",
         {"project_path": {"type": "string"}},
         lambda a: engine.project_info(**a),
+    )
+
+    register(
+        "project_undo",
+        "Undo the previous `.3mf` project edit made in this MCP session.",
+        {
+            "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean", "description": "Sync restored state to live ElegooSlicer GUI."},
+        },
+        lambda a: engine.project_undo(**a),
+    )
+
+    register(
+        "project_redo",
+        "Redo a previously undone `.3mf` project edit.",
+        {
+            "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean", "description": "Sync re-applied state to live ElegooSlicer GUI."},
+        },
+        lambda a: engine.project_redo(**a),
+    )
+
+    register(
+        "project_preflight_check",
+        "Check build volume bounds, floating parts, collisions, by-object clearances, overhangs/supports, filament slots, and optional live CANVAS/MMS match.",
+        {
+            "project_path": {"type": "string"},
+            "check_printer_canvas": {"type": "boolean", "description": "Query connected printer MMS/CANVAS trays if online (default true)."},
+        },
+        lambda a: engine.project_preflight_check(**a),
     )
 
     register(
@@ -242,6 +350,7 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
             "normal": {"type": "array", "items": {"type": "number"}, "description": "Optional explicit outward face normal [nx, ny, nz]."},
             "min_area_mm2": {"type": "number"},
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
         },
         lambda a: engine.object_lay_on_face(**a),
     )
@@ -269,24 +378,50 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
             "relative": {"type": "boolean", "description": "Default true (incremental rotation)."},
             "drop_to_bed": {"type": "boolean", "description": "Default true (keep min Z on bed)."},
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
         },
         lambda a: engine.object_rotate(**a),
     )
 
     register(
         "object_transform",
-        "Set absolute object position (offset_mm), rotation_deg, scale (uniform or [sx, sy, sz]), and/or mirror axes.",
+        "Set object position (position_mm bed center or raw offset_mm), rotation_deg, scale (uniform or [sx, sy, sz]), and/or mirror axes.",
         {
             "object_index": {"type": "integer"},
             "instance_index": {"type": "integer"},
+            "position_mm": {"type": "array", "items": {"type": "number"}, "description": "Target XY bed-center [x, y] or [x, y, min_z] in mm."},
             "offset_mm": {"type": "array", "items": {"type": "number"}},
             "rotation_deg": {"type": "array", "items": {"type": "number"}},
             "scale": {"type": ["number", "array"]},
             "mirror": {"type": "array", "items": {"type": "boolean"}},
+            "relative": {"type": "boolean"},
             "drop_to_bed": {"type": "boolean"},
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
         },
         lambda a: engine.object_transform(**a),
+    )
+
+    register(
+        "object_move",
+        "Move an object cleanly on the build plate by exact XY bounding-box center (position_mm), relative shift (delta_mm), center_on_bed, or alignment corner, with optional rotation.",
+        {
+            "object_index": {"type": "integer"},
+            "instance_index": {"type": "integer"},
+            "position_mm": {"type": "array", "items": {"type": "number"}, "description": "Target XY center [x, y] or [x, y, min_z] on bed in mm."},
+            "delta_mm": {"type": "array", "items": {"type": "number"}, "description": "Relative translation [dx, dy] or [dx, dy, dz] in mm."},
+            "center_on_bed": {"type": "boolean"},
+            "align": {"type": "string", "enum": ["center", "front_left", "front_right", "back_left", "back_right"]},
+            "margin_mm": {"type": "number", "description": "Margin from bed edge when using align (default 10 mm)."},
+            "rotation_deg": {"type": "array", "items": {"type": "number"}, "description": "Optional [rx, ry, rz] degrees."},
+            "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
+            "angle_deg": {"type": "number"},
+            "relative_rotation": {"type": "boolean"},
+            "drop_to_bed": {"type": "boolean", "description": "Keep min Z flush on Z=0 (default true)."},
+            "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
+        },
+        lambda a: engine.object_move(**a),
     )
 
     register(
@@ -296,6 +431,7 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
             "plate_id": {"type": "integer"},
             "spacing_mm": {"type": "number"},
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
         },
         lambda a: engine.object_arrange(**a),
     )
@@ -335,6 +471,7 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
                 },
             },
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
         },
         lambda a: engine.filament_set_slots(**a),
         required=["slots"],
@@ -399,6 +536,7 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
         {
             "parameters": {"type": "object", "description": "Mapping of parameter key/label -> new value."},
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean", "description": "Push changes immediately to running ElegooSlicer GUI when supported."},
         },
         lambda a: engine.params_set(**a),
         required=["parameters"],
@@ -424,6 +562,7 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
             "printer_profile": {"type": "string"},
             "filament_profiles": {"type": "array", "items": {"type": "string"}},
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
         },
         lambda a: engine.profile_select(**a),
     )
@@ -549,6 +688,23 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
         lambda a: engine.preview_object_faces(**a),
     )
 
+    register(
+        "preview_gcode_layer",
+        "Render a 2D color-coded PNG of a sliced G-code layer (walls, infill, supports, skirt/brim, travels).",
+        {
+            "gcode_path": {"type": "string", "description": "Path to .gcode or .gcode.3mf (auto-detects latest slice if omitted)."},
+            "layer_index": {"type": "integer", "description": "0-based layer index (supports negative indices like -1; default middle layer)."},
+            "z_mm": {"type": "number", "description": "Optional target Z height in mm (selects closest layer)."},
+            "plate_id": {"type": "integer", "description": "1-based plate index inside .gcode.3mf (default 1)."},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "show_travels": {"type": "boolean"},
+            "output_path": {"type": "string"},
+            "project_path": {"type": "string"},
+        },
+        lambda a: engine.preview_gcode_layer(**a),
+    )
+
     # ---- Per-Object Config, Parts, Modifiers, Cut, Layer Ranges (2.2) ----
     register(
         "object_params_get",
@@ -567,6 +723,7 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
             "parameters": {"type": "object", "description": "Mapping of parameter key/label -> value."},
             "object_index": {"type": "integer", "description": "0-based object index (default: 0)."},
             "project_path": {"type": "string"},
+            "live_sync": {"type": "boolean"},
         },
         lambda a: engine.object_params_set(**a),
         required=["parameters"],
@@ -744,6 +901,33 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
         lambda a: engine.gui_app_config(**a),
     )
 
+    register(
+        "gui_live_sync_mode",
+        "Get or set automatic live-GUI sync policy ('off', 'native' for SlicerIPC builds, or 'always' including WM_COPYDATA reload).",
+        {"mode": {"type": "string", "enum": ["off", "native", "always"]}},
+        lambda a: engine.gui_live_sync_mode(**a),
+    )
+
+    register(
+        "gui_notify",
+        "Push an in-app notification toast banner into running ElegooSlicer GUI (SlicerIPC builds).",
+        {"message": {"type": "string"}},
+        lambda a: engine.gui_notify(**a),
+        required=["message"],
+    )
+
+    register(
+        "gui_screenshot",
+        "Capture a live OpenGL 3D screenshot from ElegooSlicer (or fall back to software plate PNG preview).",
+        {
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "output_path": {"type": "string"},
+            "project_path": {"type": "string"},
+        },
+        lambda a: engine.gui_screenshot(**a),
+    )
+
     # ---- Persistent User Presets (2.5) ----
     register(
         "profile_save_user",
@@ -858,12 +1042,130 @@ def build_tool_registry(engine: ProjectEngine) -> tuple[list[dict[str, Any]], di
     return tools, handlers
 
 
+MCP_RESOURCES = [
+    {
+        "uri": "elegoo://project/info",
+        "name": "Active Project Info",
+        "description": "Metadata, bed dimensions, profiles, filament slots, and objects in the active .3mf project.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "elegoo://project/preflight",
+        "name": "Project Preflight Report",
+        "description": "Bed bounds, collision, overhang/support, and filament slot sanity report for the active project.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "elegoo://gui/windows",
+        "name": "ElegooSlicer Desktop Windows",
+        "description": "Currently open ElegooSlicer GUI windows, modal popups, buttons, and checkboxes.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "elegoo://gui/sync-status",
+        "name": "GUI Live Sync Status",
+        "description": "Live IPC status, native slicer.* namespace availability, and auto-sync mode.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "elegoo://printer/status",
+        "name": "Live Printer Status",
+        "description": "Selected connected Elegoo printer status, temperatures, progress, and CANVAS/MMS trays.",
+        "mimeType": "application/json",
+    },
+]
+
+
+MCP_PROMPTS = [
+    {
+        "name": "prepare_tpu_print",
+        "description": "Guided workflow to configure Elegoo Centauri Carbon 2 for TPU 95A, arrange parts safely, preflight, slice, and preview.",
+        "arguments": [
+            {"name": "model_paths", "description": "Comma-separated 3D model file paths (.stl/.step/.3mf)", "required": False},
+        ],
+    },
+    {
+        "name": "prepare_multicolor_canvas",
+        "description": "Sync CANVAS/MMS trays from the live printer, assign objects to filament slots, preflight, and slice.",
+        "arguments": [
+            {"name": "printer_id", "description": "Optional target printer ID", "required": False},
+        ],
+    },
+    {
+        "name": "orient_and_preflight_part",
+        "description": "Inspect printable faces via preview_object_faces, orient onto best exterior face, move cleanly, and run preflight check.",
+        "arguments": [
+            {"name": "object_index", "description": "0-based object index", "required": False},
+        ],
+    },
+    {
+        "name": "inspect_and_fix_slice",
+        "description": "Slice the active plate, inspect G-code layer PNGs, and tune print settings if issues are visible.",
+        "arguments": [
+            {"name": "layer_index", "description": "Optional 0-based layer index to inspect", "required": False},
+        ],
+    },
+]
+
+
 class ElegooMCPServer:
     """JSON-RPC 2.0 MCP Server implementation."""
 
     def __init__(self, engine: ProjectEngine | None = None) -> None:
         self.engine = engine or ProjectEngine()
         self.tools, self.handlers = build_tool_registry(self.engine)
+
+    def _read_resource(self, uri: str) -> dict[str, Any]:
+        if uri == "elegoo://project/info":
+            data = self.engine.project_info()
+        elif uri == "elegoo://project/preflight":
+            data = self.engine.project_preflight_check(check_printer_canvas=False)
+        elif uri == "elegoo://gui/windows":
+            data = self.engine.gui_list_windows()
+        elif uri == "elegoo://gui/sync-status":
+            data = self.engine.gui_sync_status()
+        elif uri == "elegoo://printer/status":
+            data = self.engine.printer_status()
+        else:
+            raise KeyError(f"Unknown resource URI: {uri}")
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(data, indent=2, ensure_ascii=False),
+                }
+            ]
+        }
+
+    def _get_prompt(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        args = arguments or {}
+        texts = {
+            "prepare_tpu_print": (
+                "Prepare a TPU 95A print on Elegoo Centauri Carbon 2: create/open project with `project_new`, "
+                f"add models ({args.get('model_paths', 'active project objects')}), select TPU preset and tuned speeds/retraction via `params_set`, "
+                "position parts with `object_move`/`object_arrange`, verify with `project_preflight_check` and `preview_plate`, then slice with `slice_project`."
+            ),
+            "prepare_multicolor_canvas": (
+                f"Read live CANVAS/MMS slots via `filament_sync_from_printer` (printer_id={args.get('printer_id', 'auto')}), "
+                "assign each object with `filament_assign_to_object`, run `project_preflight_check`, slice with `slice_project`, and inspect layer 0 with `preview_gcode_layer`."
+            ),
+            "orient_and_preflight_part": (
+                f"Inspect object #{args.get('object_index', 0)} using `object_list_faces` and `preview_object_faces`, "
+                "lay it onto the optimal exterior face (`object_lay_on_face` or `object_auto_orient`), position with `object_move`, then run `project_preflight_check`."
+            ),
+            "inspect_and_fix_slice": (
+                f"Slice the active project with `slice_project`, render layer `{args.get('layer_index', 'mid')}` via `preview_gcode_layer`, "
+                "and adjust wall/infill/support parameters via `params_set` if any defect is visible."
+            ),
+        }
+        if name not in texts:
+            raise KeyError(f"Unknown prompt: {name}")
+        desc = next(p["description"] for p in MCP_PROMPTS if p["name"] == name)
+        return {
+            "description": desc,
+            "messages": [{"role": "user", "content": {"type": "text", "text": texts[name]}}],
+        }
 
     def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         msg_id = msg.get("id")
@@ -878,7 +1180,11 @@ class ElegooMCPServer:
                 client_proto = params.get("protocolVersion") or PROTOCOL_VERSION
                 result = {
                     "protocolVersion": client_proto if isinstance(client_proto, str) else PROTOCOL_VERSION,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
+                    },
                     "serverInfo": {
                         "name": "elegoo-slicer-mcp",
                         "version": __version__,
@@ -898,6 +1204,50 @@ class ElegooMCPServer:
                     "id": msg_id,
                     "result": {"tools": self.tools},
                 }
+
+            if method == "resources/list":
+                return None if is_notification else {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"resources": MCP_RESOURCES},
+                }
+
+            if method == "resources/read":
+                uri = params.get("uri", "")
+                try:
+                    res = self._read_resource(uri)
+                except KeyError as exc:
+                    return None if is_notification else {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32602, "message": str(exc)},
+                    }
+                except Exception as exc:
+                    return None if is_notification else {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32002, "message": str(exc)},
+                    }
+                return None if is_notification else {"jsonrpc": "2.0", "id": msg_id, "result": res}
+
+            if method == "prompts/list":
+                return None if is_notification else {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"prompts": MCP_PROMPTS},
+                }
+
+            if method == "prompts/get":
+                pname = params.get("name", "")
+                try:
+                    res = self._get_prompt(pname, params.get("arguments") or {})
+                except KeyError as exc:
+                    return None if is_notification else {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32602, "message": str(exc)},
+                    }
+                return None if is_notification else {"jsonrpc": "2.0", "id": msg_id, "result": res}
 
             if method == "tools/call":
                 tool_name = params.get("name", "")
@@ -1133,6 +1483,8 @@ class ElegooMCPServer:
                 self._send_json(200, {"closed": True, "sessionId": req_sid})
 
             def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
                 path = self._route_path()
                 if path not in {"/mcp", "/"}:
                     self._send_json(404, {"error": f"Not found: {path}"})
@@ -1140,8 +1492,6 @@ class ElegooMCPServer:
                 if not self._check_auth():
                     return
 
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length).decode("utf-8", errors="replace")
                 try:
                     payload = json.loads(raw)
                 except json.JSONDecodeError as exc:

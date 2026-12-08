@@ -68,7 +68,8 @@ public:
         
         boost::system::error_code ec;
         mSocket->close(ec);
-        mWriteQueue.clear();
+        auto self = shared_from_this();
+        boost::asio::post(mStrand, [self]() { self->mWriteQueue.clear(); });
     }
 
     void sendEvent(const IPCEvent& event)
@@ -256,7 +257,12 @@ private:
         boost::asio::async_write(*mSocket, buffers,
                                  boost::asio::bind_executor(mStrand, [this, self, lengthBuffer, msgBuffer](const boost::system::error_code& ec,
                                                                                                            std::size_t) {
-                                     mWriteQueue.pop_front();
+                                     if (mClosed.load()) {
+                                         mWriteQueue.clear();
+                                         return;
+                                     }
+                                     if (!mWriteQueue.empty())
+                                         mWriteQueue.pop_front();
 
                                      if (ec) {
                                          close();
@@ -485,6 +491,18 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
     response.method = request.method;
 
     try {
+        const auto& reqParams = request.params.is_object() ? request.params : nlohmann::json::object();
+        auto require_keys = [&reqParams, &response](std::initializer_list<const char*> keys) -> bool {
+            for (const char* k : keys) {
+                if (!reqParams.contains(k) || reqParams[k].is_null()) {
+                    response.code    = static_cast<int>(PrinterNetworkErrorCode::INVALID_PARAMETER);
+                    response.message = std::string("Missing required parameter: ") + k;
+                    return false;
+                }
+            }
+            return true;
+        };
+
         std::string namesp, actualMethod;
         size_t      dotPos = request.method.find('.');
         if (dotPos != std::string::npos) {
@@ -497,7 +515,8 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
 
         if (namesp == "printer") {
             if (actualMethod == "getPrinterNetworkInfo") {
-                auto printerInfo = PrinterManager::getInstance()->getPrinterNetworkInfo(request.params["printerId"]);
+                if (!require_keys({"printerId"})) return response;
+                auto printerInfo = PrinterManager::getInstance()->getPrinterNetworkInfo(reqParams["printerId"].get<std::string>());
                 response.data    = convertPrinterNetworkInfoToJson(printerInfo);
             } else if (actualMethod == "getPrinterList") {
                 auto           printers     = PrinterManager::getInstance()->getPrinterList();
@@ -507,9 +526,10 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                 }
                 response.data = printerArray;
             } else if (actualMethod == "getSelectedPrinter") {
-                auto printerInfo = PrinterManager::getInstance()->getSelectedPrinter(request.params["printerModel"],
-                                                                                     request.params["printerId"]);
-                response.data    = convertPrinterNetworkInfoToJson(printerInfo);
+                std::string printerModel = reqParams.value("printerModel", std::string());
+                std::string printerId    = reqParams.value("printerId", std::string());
+                auto        printerInfo  = PrinterManager::getInstance()->getSelectedPrinter(printerModel, printerId);
+                response.data            = convertPrinterNetworkInfoToJson(printerInfo);
             } else if (actualMethod == "discoverPrinter") {
                 auto result      = PrinterManager::getInstance()->discoverPrinter();
                 response.code    = static_cast<int>(result.code);
@@ -522,85 +542,104 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                     response.data = printerArray;
                 }
             } else if (actualMethod == "cancelBindPrinter") {
-                PrinterNetworkInfo printerInfo = convertJsonToPrinterNetworkInfo(request.params);
+                PrinterNetworkInfo printerInfo = convertJsonToPrinterNetworkInfo(reqParams);
                 auto               result      = PrinterManager::getInstance()->cancelBindPrinter(printerInfo);
                 response.code                  = static_cast<int>(result.code);
                 response.message               = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "addPrinter") {
-                PrinterNetworkInfo printer = convertJsonToPrinterNetworkInfo(request.params);
+                PrinterNetworkInfo printer = convertJsonToPrinterNetworkInfo(reqParams);
                 auto               result  = PrinterManager::getInstance()->addPrinter(printer);
                 response.code              = static_cast<int>(result.code);
                 response.message           = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "deletePrinter") {
-                auto result      = PrinterManager::getInstance()->deletePrinter(request.params["printerId"]);
+                if (!require_keys({"printerId"})) return response;
+                auto result      = PrinterManager::getInstance()->deletePrinter(reqParams["printerId"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "updatePrinterName") {
-                auto result      = PrinterManager::getInstance()->updatePrinterName(request.params["printerId"], request.params["name"]);
+                if (!require_keys({"printerId", "name"})) return response;
+                auto result      = PrinterManager::getInstance()->updatePrinterName(reqParams["printerId"].get<std::string>(), reqParams["name"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "updatePrinterHost") {
-                auto result      = PrinterManager::getInstance()->updatePrinterHost(request.params["printerId"], request.params["host"]);
+                if (!require_keys({"printerId", "host"})) return response;
+                auto result      = PrinterManager::getInstance()->updatePrinterHost(reqParams["printerId"].get<std::string>(), reqParams["host"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "updatePhysicalPrinter") {
-                PrinterNetworkInfo printerInfo = convertJsonToPrinterNetworkInfo(request.params["printerInfo"]);
-                auto               result = PrinterManager::getInstance()->updatePhysicalPrinter(request.params["printerId"], printerInfo);
+                if (!require_keys({"printerId", "printerInfo"})) return response;
+                PrinterNetworkInfo printerInfo = convertJsonToPrinterNetworkInfo(reqParams["printerInfo"]);
+                auto               result = PrinterManager::getInstance()->updatePhysicalPrinter(reqParams["printerId"].get<std::string>(), printerInfo);
                 response.code             = static_cast<int>(result.code);
                 response.message          = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "getFileList") {
-                auto result      = PrinterManager::getInstance()->getFileList(request.params["printerId"], request.params["pageNumber"],
-                                                                              request.params["pageSize"]);
+                if (!require_keys({"printerId"})) return response;
+                int  pageNumber  = reqParams.value("pageNumber", 1);
+                int  pageSize    = reqParams.value("pageSize", 50);
+                auto result      = PrinterManager::getInstance()->getFileList(reqParams["printerId"].get<std::string>(), pageNumber, pageSize);
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = convertPrinterPrintFileResponseToJson(*result.data);
             } else if (actualMethod == "getPrintTaskList") {
-                auto result   = PrinterManager::getInstance()->getPrintTaskList(request.params["printerId"], request.params["pageNumber"],
-                                                                                 request.params["pageSize"]);
-                response.code = static_cast<int>(result.code);
+                if (!require_keys({"printerId"})) return response;
+                int  pageNumber  = reqParams.value("pageNumber", 1);
+                int  pageSize    = reqParams.value("pageSize", 50);
+                auto result      = PrinterManager::getInstance()->getPrintTaskList(reqParams["printerId"].get<std::string>(), pageNumber, pageSize);
+                response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = convertPrinterPrintTaskResponseToJson(*result.data);
             } else if (actualMethod == "getExceptionList") {
-                auto result      = PrinterManager::getInstance()->getExceptionList(request.params["printerId"], request.params["pageNumber"],
-                                                                                   request.params["pageSize"]);
+                if (!require_keys({"printerId"})) return response;
+                int  pageNumber  = reqParams.value("pageNumber", 1);
+                int  pageSize    = reqParams.value("pageSize", 50);
+                auto result      = PrinterManager::getInstance()->getExceptionList(reqParams["printerId"].get<std::string>(), pageNumber, pageSize);
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = convertPrinterExceptionResponseToJson(*result.data);
             } else if (actualMethod == "deletePrintTasks") {
+                if (!require_keys({"printerId", "taskIds"})) return response;
                 std::vector<std::string> taskIds;
-                if (request.params["taskIds"].is_array()) {
-                    for (const auto& taskId : request.params["taskIds"]) {
-                        taskIds.push_back(taskId.get<std::string>());
+                if (reqParams["taskIds"].is_array()) {
+                    for (const auto& taskId : reqParams["taskIds"]) {
+                        if (taskId.is_string())
+                            taskIds.push_back(taskId.get<std::string>());
                     }
+                } else {
+                    response.code    = static_cast<int>(PrinterNetworkErrorCode::INVALID_PARAMETER);
+                    response.message = "'taskIds' must be an array of strings";
+                    return response;
                 }
-                auto result      = PrinterManager::getInstance()->deletePrintTasks(request.params["printerId"], taskIds);
+                auto result      = PrinterManager::getInstance()->deletePrintTasks(reqParams["printerId"].get<std::string>(), taskIds);
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "sendRtmMessage") {
-                auto result      = PrinterManager::getInstance()->sendRtmMessage(request.params["printerId"], request.params["message"]);
+                if (!require_keys({"printerId", "message"})) return response;
+                std::string msgStr = reqParams["message"].is_string() ? reqParams["message"].get<std::string>() : reqParams["message"].dump();
+                auto        result = PrinterManager::getInstance()->sendRtmMessage(reqParams["printerId"].get<std::string>(), msgStr);
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "getFileDetail") {
-                auto result      = PrinterManager::getInstance()->getFileDetail(request.params["printerId"], request.params["fileName"]);
+                if (!require_keys({"printerId", "fileName"})) return response;
+                auto result      = PrinterManager::getInstance()->getFileDetail(reqParams["printerId"].get<std::string>(), reqParams["fileName"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
@@ -620,21 +659,21 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                     response.data = devicesJson;
                 }
             } else if (actualMethod == "renewLicense") {
-                std::string serialNumber = request.params.value("serialNumber", "");
+                std::string serialNumber = reqParams.value("serialNumber", "");
                 auto        result       = PrinterManager::getInstance()->renewLicense(serialNumber);
                 response.code            = static_cast<int>(result.code);
                 response.message         = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "refreshPrinterStatus") {
-                std::string printerId = request.params.value("printerId", "");
+                std::string printerId = reqParams.value("printerId", "");
                 auto        result    = PrinterManager::getInstance()->refreshPrinterStatus(printerId);
                 response.code         = static_cast<int>(result.code);
                 response.message      = result.message;
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "getPrinterStatusRaw") {
-                std::string printerId = request.params.value("printerId", "");
+                std::string printerId = reqParams.value("printerId", "");
                 auto        result    = PrinterManager::getInstance()->getPrinterStatusRaw(printerId);
                 response.code         = static_cast<int>(result.code);
                 response.message      = result.message;
@@ -645,13 +684,14 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                 response.code = static_cast<int>(PrinterNetworkErrorCode::SUCCESS);
                 response.data = true;
             } else if (actualMethod == "getPrinterMmsInfo") {
-                auto result      = PrinterManager::getInstance()->getPrinterMmsInfo(request.params["printerId"]);
+                if (!require_keys({"printerId"})) return response;
+                auto result      = PrinterManager::getInstance()->getPrinterMmsInfo(reqParams["printerId"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = convertPrinterMmsGroupToJson(*result.data);
             } else if (actualMethod == "upload") {
-                PrinterNetworkParams params = convertJsonToPrinterNetworkParams(request.params);
+                PrinterNetworkParams params = convertJsonToPrinterNetworkParams(reqParams);
                 auto result = PrinterUploadManager::getInstance()->startAsyncUpload(params);
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
@@ -659,13 +699,15 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                     response.data["taskId"] = *result.data;
                 }
             } else if (actualMethod == "getUploadTask") {
-                auto result      = PrinterUploadManager::getInstance()->getUploadTask(request.params["taskId"]);
+                if (!require_keys({"taskId"})) return response;
+                auto result      = PrinterUploadManager::getInstance()->getUploadTask(reqParams["taskId"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
                     response.data = convertUploadTaskInfoToJson(*result.data);
             } else if (actualMethod == "cancelUploadTask") {
-                auto result      = PrinterUploadManager::getInstance()->cancelUploadTask(request.params["taskId"]);
+                if (!require_keys({"taskId"})) return response;
+                auto result      = PrinterUploadManager::getInstance()->cancelUploadTask(reqParams["taskId"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
@@ -698,14 +740,15 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                 if (result.hasData())
                     response.data = convertUserNetworkInfoToJson(*result.data);
             } else if (actualMethod == "bindWANPrinter") {
-                PrinterNetworkInfo printerInfo = convertJsonToPrinterNetworkInfo(request.params);
+                PrinterNetworkInfo printerInfo = convertJsonToPrinterNetworkInfo(reqParams);
                 auto               result      = UserNetworkManager::getInstance()->bindWANPrinter(printerInfo);
                 response.code                  = static_cast<int>(result.code);
                 response.message               = result.message;
                 if (result.hasData())
                     response.data = convertPrinterNetworkInfoToJson(*result.data);
             } else if (actualMethod == "unbindWANPrinter") {
-                auto result      = UserNetworkManager::getInstance()->unbindWANPrinter(request.params["serialNumber"]);
+                if (!require_keys({"serialNumber"})) return response;
+                auto result      = UserNetworkManager::getInstance()->unbindWANPrinter(reqParams["serialNumber"].get<std::string>());
                 response.code    = static_cast<int>(result.code);
                 response.message = result.message;
                 if (result.hasData())
@@ -728,7 +771,7 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                 if (result.hasData())
                     response.data = *result.data;
             } else if (actualMethod == "refreshToken") {
-                UserNetworkInfo userInfo          = convertJsonToUserNetworkInfo(request.params);
+                UserNetworkInfo userInfo          = convertJsonToUserNetworkInfo(reqParams);
                 auto            refreshedUserInfo = UserNetworkManager::getInstance()->refreshToken(userInfo);
                 if (refreshedUserInfo.userId.empty()) {
                     response.code    = static_cast<int>(PrinterNetworkErrorCode::INVALID_USERNAME_OR_PASSWORD);
@@ -739,8 +782,14 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
                     response.data = convertUserNetworkInfoToJson(refreshedUserInfo);
                 }
             } else if (actualMethod == "checkUserAuthStatus") {
-                UserNetworkInfo         requestUserInfo = convertJsonToUserNetworkInfo(request.params["requestUserInfo"]);
-                PrinterNetworkErrorCode errorCode       = static_cast<PrinterNetworkErrorCode>(request.params["errorCode"].get<int>());
+                if (!require_keys({"requestUserInfo", "errorCode"})) return response;
+                if (!reqParams["errorCode"].is_number_integer()) {
+                    response.code    = static_cast<int>(PrinterNetworkErrorCode::INVALID_PARAMETER);
+                    response.message = "'errorCode' must be an integer";
+                    return response;
+                }
+                UserNetworkInfo         requestUserInfo = convertJsonToUserNetworkInfo(reqParams["requestUserInfo"]);
+                PrinterNetworkErrorCode errorCode       = static_cast<PrinterNetworkErrorCode>(reqParams["errorCode"].get<int>());
                 UserNetworkManager::getInstance()->checkUserAuthStatus(requestUserInfo, errorCode);
                 response.code = static_cast<int>(PrinterNetworkErrorCode::SUCCESS);
                 response.data = true;
@@ -750,9 +799,9 @@ IPCResponse IPCServer::handleRequest(const IPCRequest& request)
             }
         } else if (namesp == "telemetry") {
             if (actualMethod == "reportEvent") {
-                const std::string eventName = request.params.value("event_name", "");
-                const std::string pageName  = request.params.value("page_name", "");
-                const nlohmann::json content = request.params.contains("content") ? request.params["content"] : nlohmann::json();
+                const std::string eventName = reqParams.value("event_name", "");
+                const std::string pageName  = reqParams.value("page_name", "");
+                const nlohmann::json content = reqParams.contains("content") ? reqParams["content"] : nlohmann::json();
                 TelemetryReporter::getInstance()->reportEvent(eventName, content, pageName);
                 response.code = static_cast<int>(PrinterNetworkErrorCode::SUCCESS);
                 response.data = true;

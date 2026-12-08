@@ -771,6 +771,189 @@ class TestElegooSlicerMCP(unittest.TestCase):
                 self.assertTrue(res["closed"])
                 self.assertEqual(clicked, [302, 301])
 
+    def test_object_move_off_origin_and_undo_redo(self) -> None:
+        self._call_tool("project_new", {})
+        # Build an off-origin STL box centered locally at (50, 30, 15)
+        box = make_primitive("box", {"size_x": 20.0, "size_y": 10.0, "size_z": 10.0})
+        import numpy as np
+
+        shifted = type(box)(vertices=box.vertices + np.array([50.0, 30.0, 15.0]), triangles=box.triangles)
+        stl_path = self.tmp_dir / "off_origin.stl"
+        save_binary_stl(shifted, stl_path)
+
+        self._call_tool("object_add", {"items": [{"path": str(stl_path)}], "auto_arrange": True})
+
+        moved = self._call_tool("object_move", {"object_index": 0, "position_mm": [100.0, 150.0]})
+        inst = moved["object"]["instances"][0]
+        self.assertAlmostEqual(inst["bed_center_xy_mm"][0], 100.0, delta=0.05)
+        self.assertAlmostEqual(inst["bed_center_xy_mm"][1], 150.0, delta=0.05)
+        self.assertAlmostEqual(inst["world_bbox_min_mm"][2], 0.0, delta=0.05)
+
+        shifted_res = self._call_tool(
+            "object_move",
+            {"object_index": 0, "delta_mm": [15.0, -25.0], "axis": "Z", "angle_deg": 90.0},
+        )
+        inst2 = shifted_res["object"]["instances"][0]
+        self.assertAlmostEqual(inst2["bed_center_xy_mm"][0], 115.0, delta=0.05)
+        self.assertAlmostEqual(inst2["bed_center_xy_mm"][1], 125.0, delta=0.05)
+        # Box swapped XY extents after 90-deg Z rotation: 10 x 20
+        self.assertAlmostEqual(inst2["world_size_mm"][0], 10.0, delta=0.2)
+        self.assertAlmostEqual(inst2["world_size_mm"][1], 20.0, delta=0.2)
+
+        centered = self._call_tool("object_move", {"object_index": 0, "center_on_bed": True})
+        inst_c = centered["object"]["instances"][0]
+        self.assertAlmostEqual(inst_c["bed_center_xy_mm"][0], 128.0, delta=0.5)
+        self.assertAlmostEqual(inst_c["bed_center_xy_mm"][1], 128.0, delta=0.5)
+
+        aligned = self._call_tool("object_move", {"object_index": 0, "align": "front_left", "margin_mm": 10.0})
+        inst_a = aligned["object"]["instances"][0]
+        self.assertAlmostEqual(inst_a["world_bbox_min_mm"][0], 10.0, delta=0.1)
+        self.assertAlmostEqual(inst_a["world_bbox_min_mm"][1], 10.0, delta=0.1)
+
+        # Undo should restore centered position; Redo returns to front_left
+        undo_res = self._call_tool("project_undo", {})
+        self.assertTrue(undo_res["ok"])
+        after_undo = self._call_tool("object_list", {})["objects"][0]["instances"][0]
+        self.assertAlmostEqual(after_undo["bed_center_xy_mm"][0], 128.0, delta=0.5)
+
+        redo_res = self._call_tool("project_redo", {})
+        self.assertTrue(redo_res["ok"])
+        after_redo = self._call_tool("object_list", {})["objects"][0]["instances"][0]
+        self.assertAlmostEqual(after_redo["world_bbox_min_mm"][0], 10.0, delta=0.1)
+
+    def test_preflight_check_and_gcode_layer_preview(self) -> None:
+        self._call_tool("project_new", {})
+        self._call_tool(
+            "object_add",
+            {
+                "items": [
+                    {"primitive": "cube", "params": {"size_x": 30, "size_y": 30, "size_z": 20}},
+                    {"primitive": "cube", "params": {"size_x": 30, "size_y": 30, "size_z": 20}},
+                ],
+                "auto_arrange": True,
+            },
+        )
+        ok_pre = self._call_tool("project_preflight_check", {"check_printer_canvas": False})
+        self.assertTrue(ok_pre["ok"], f"Expected clean preflight, got: {ok_pre}")
+
+        # Force collision + out-of-bed
+        self._call_tool("object_move", {"object_index": 0, "position_mm": [250.0, 100.0]})
+        self._call_tool("object_move", {"object_index": 1, "position_mm": [250.0, 100.0]})
+        bad_pre = self._call_tool("project_preflight_check", {"check_printer_canvas": False})
+        self.assertFalse(bad_pre["ok"])
+        codes = {e["code"] for e in bad_pre["errors"]}
+        self.assertIn("OUT_OF_BED", codes)
+        self.assertIn("OBJECT_COLLISION", codes)
+
+        # G-code layer PNG rendering from both raw .gcode and .gcode.3mf
+        sample_gcode = "\n".join(
+            [
+                "G90",
+                "M82",
+                ";LAYER_CHANGE",
+                ";Z:0.2",
+                ";TYPE:Skirt/Brim",
+                "G0 X90 Y90 Z0.2",
+                "G1 X160 Y90 E5.0",
+                "G1 X160 Y160 E10.0",
+                "G1 X90 Y160 E15.0",
+                "G1 X90 Y90 E20.0",
+                ";LAYER_CHANGE",
+                ";Z:0.4",
+                ";TYPE:Outer wall",
+                "G0 X100 Y100 Z0.4",
+                "G1 X150 Y100 E24.0",
+                "G1 X150 Y150 E28.0",
+                ";TYPE:Sparse infill",
+                "G0 X105 Y105",
+                "G1 X145 Y145 E31.0",
+            ]
+        )
+        gcode_file = self.tmp_dir / "sample.gcode"
+        gcode_file.write_text(sample_gcode, encoding="utf-8")
+        raw_res = self._call_tool_raw(
+            "preview_gcode_layer",
+            {"gcode_path": str(gcode_file), "layer_index": 1, "width": 320, "height": 320},
+        )
+        meta1 = json.loads(raw_res["content"][0]["text"])
+        self.assertEqual(meta1["total_layers"], 2)
+        self.assertEqual(meta1["layer_index"], 1)
+        self.assertAlmostEqual(meta1["z_mm"], 0.4, delta=0.01)
+        self.assertIn("Outer wall", meta1["types_present"])
+        self.assertEqual(raw_res["content"][1]["type"], "image")
+        self.assertTrue(base64.b64decode(raw_res["content"][1]["data"]).startswith(b"\x89PNG\r\n\x1a\n"))
+
+        gcode_3mf = self.tmp_dir / "sample.gcode.3mf"
+        with zipfile.ZipFile(gcode_3mf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Metadata/plate_1.gcode", sample_gcode)
+        z_res = self._call_tool_raw(
+            "preview_gcode_layer",
+            {"gcode_path": str(gcode_3mf), "z_mm": 0.2, "plate_id": 1, "width": 320, "height": 320},
+        )
+        meta2 = json.loads(z_res["content"][0]["text"])
+        self.assertEqual(meta2["layer_index"], 0)
+        self.assertAlmostEqual(meta2["z_mm"], 0.2, delta=0.01)
+
+    def test_live_sync_native_ipc_and_mcp_resources_prompts_annotations(self) -> None:
+        init_resp = self.server.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        caps = init_resp["result"]["capabilities"]
+        self.assertIn("resources", caps)
+        self.assertIn("prompts", caps)
+
+        # Tool annotations verification
+        tools_resp = self.server.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools_by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
+        self.assertGreaterEqual(len(tools_by_name), 57)
+        self.assertTrue(tools_by_name["params_get"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools_by_name["params_get"]["annotations"]["destructiveHint"])
+        self.assertTrue(tools_by_name["printer_stop"]["annotations"]["destructiveHint"])
+        self.assertTrue(tools_by_name["printer_stop"]["annotations"]["openWorldHint"])
+
+        # Resources list + read
+        res_list = self.server.handle_jsonrpc({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+        uris = {r["uri"] for r in res_list["result"]["resources"]}
+        self.assertIn("elegoo://project/info", uris)
+        self.assertIn("elegoo://project/preflight", uris)
+        self._call_tool("project_new", {})
+        res_read = self.server.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "elegoo://project/info"}}
+        )
+        parsed_res = json.loads(res_read["result"]["contents"][0]["text"])
+        self.assertIn("bed_size_mm", parsed_res)
+
+        # Prompts list + get
+        pr_list = self.server.handle_jsonrpc({"jsonrpc": "2.0", "id": 5, "method": "prompts/list"})
+        pnames = {p["name"] for p in pr_list["result"]["prompts"]}
+        self.assertIn("prepare_tpu_print", pnames)
+        pr_get = self.server.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": {"name": "prepare_tpu_print"}}
+        )
+        self.assertIn("messages", pr_get["result"])
+        self.assertEqual(pr_get["result"]["messages"][0]["role"], "user")
+
+        # Native live_sync dispatch on params_set, object_params_set, object_move
+        self._call_tool("object_add", {"items": [{"primitive": "cube"}], "auto_arrange": True})
+        ipc_calls: list[tuple[str, dict]] = []
+
+        def fake_ipc_call(method: str, params: dict | None = None, timeout: float | None = None):
+            ipc_calls.append((method, params or {}))
+            return {"ok": True}
+
+        with mock.patch.object(self.engine.ipc, "supports_slicer_namespace", return_value=True), mock.patch.object(
+            self.engine.ipc, "call", side_effect=fake_ipc_call
+        ):
+            r1 = self._call_tool("params_set", {"parameters": {"Hauteur de couche": 0.16}})
+            self.assertEqual(r1["live_sync"]["mode"], "native_live_ipc")
+            r2 = self._call_tool("object_params_set", {"object_index": 0, "parameters": {"wall_loops": 4}})
+            self.assertEqual(r2["live_sync"]["mode"], "native_live_ipc")
+            r3 = self._call_tool("object_move", {"object_index": 0, "position_mm": [110.0, 120.0]})
+            self.assertEqual(r3["live_sync"]["mode"], "native_live_ipc")
+
+        methods_called = [m for m, _ in ipc_calls]
+        self.assertIn("slicer.setConfig", methods_called)
+        self.assertIn("slicer.setObjectConfig", methods_called)
+        self.assertIn("slicer.moveObject", methods_called)
+
 
 if __name__ == "__main__":
     unittest.main()

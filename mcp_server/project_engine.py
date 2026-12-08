@@ -46,7 +46,7 @@ from .mesh_engine import (
     split_mesh_by_z,
     str_to_matrix,
 )
-from .render_engine import render_object_faces, render_plate_preview
+from .render_engine import render_gcode_layer_png, render_object_faces, render_plate_preview
 
 
 NS_3MF = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
@@ -166,6 +166,12 @@ class ProjectEngine:
         self.registry = registry or ConfigRegistry()
         self.ipc = ipc_client or ElegooIPCClient()
         self._active_project: Path | None = self._load_active_project_path()
+        self._undo_stacks: dict[str, list[bytes]] = {}
+        self._redo_stacks: dict[str, list[bytes]] = {}
+        self._max_undo_depth: int = 20
+        self._suppress_undo_record: bool = False
+        mode_env = os.environ.get("ELEGOO_MCP_AUTO_LIVE_SYNC", "native").strip().lower()
+        self.live_sync_mode: str = mode_env if mode_env in {"off", "native", "always"} else "native"
 
     @staticmethod
     def _default_workspace_dir() -> Path:
@@ -678,6 +684,14 @@ class ProjectEngine:
             normalized_ps, indent=4, ensure_ascii=False
         ).encode("utf-8")
 
+        if not self._suppress_undo_record and path.exists():
+            key = str(path.resolve())
+            stack = self._undo_stacks.setdefault(key, [])
+            stack.append(path.read_bytes())
+            if len(stack) > self._max_undo_depth:
+                del stack[: len(stack) - self._max_undo_depth]
+            self._redo_stacks.pop(key, None)
+
         tmp_path = path.with_suffix(".3mf.tmp")
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for k, v in entries.items():
@@ -1045,6 +1059,10 @@ class ProjectEngine:
                         "plate_id": inst.get("plate_id", 1),
                         "printable": inst.get("printable", True),
                         **dec,
+                        "bed_center_xy_mm": [
+                            round(float(0.5 * (bmin[0] + bmax[0])), 3),
+                            round(float(0.5 * (bmin[1] + bmax[1])), 3),
+                        ],
                         "world_bbox_min_mm": [round(float(x), 3) for x in bmin],
                         "world_bbox_max_mm": [round(float(x), 3) for x in bmax],
                         "world_size_mm": [round(float(x), 3) for x in (bmax - bmin)],
@@ -1222,6 +1240,7 @@ class ProjectEngine:
         normal: list[float] | None = None,
         min_area_mm2: float = 5.0,
         project_path: str | None = None,
+        live_sync: bool | None = None,
     ) -> dict[str, Any]:
         target = self.resolve_project_path(project_path, must_exist=True)
         state = self._read_3mf_bundle(target)
@@ -1247,12 +1266,23 @@ class ProjectEngine:
 
         inst["matrix"] = compute_lay_on_face_matrix(obj["mesh"], inst["matrix"], target_normal, bed_z=0.0)
         self._write_3mf_bundle(target, state)
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[
+                (
+                    "slicer.layOnFace",
+                    {"object_index": object_index, "instance_index": instance_index, "normal": target_normal},
+                )
+            ],
+        )
         return {
             "project_path": str(target),
             "object_index": object_index,
             "applied_face": chosen_face,
             "applied_normal": target_normal,
             "object": self._summarize_objects(state)[object_index],
+            "live_sync": sync_res,
         }
 
     def object_auto_orient(
@@ -1304,6 +1334,7 @@ class ProjectEngine:
         relative: bool = True,
         drop_to_bed: bool = True,
         project_path: str | None = None,
+        live_sync: bool | None = None,
     ) -> dict[str, Any]:
         target = self.resolve_project_path(project_path, must_exist=True)
         state = self._read_3mf_bundle(target)
@@ -1345,9 +1376,28 @@ class ProjectEngine:
         inst["matrix"] = m
 
         self._write_3mf_bundle(target, state)
+        summary = self._summarize_objects(state)[object_index]
+        inst_sum = summary["instances"][instance_index]
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[
+                (
+                    "slicer.transformObject",
+                    {
+                        "object_index": object_index,
+                        "instance_index": instance_index,
+                        "rotation_deg": inst_sum["rotation_deg"],
+                        "position_mm": inst_sum["bed_center_xy_mm"],
+                        "ensure_on_bed": drop_to_bed,
+                    },
+                )
+            ],
+        )
         return {
             "project_path": str(target),
-            "object": self._summarize_objects(state)[object_index],
+            "object": summary,
+            "live_sync": sync_res,
         }
 
     def object_transform(
@@ -1355,11 +1405,14 @@ class ProjectEngine:
         object_index: int = 0,
         instance_index: int = 0,
         offset_mm: list[float] | None = None,
+        position_mm: list[float] | None = None,
         rotation_deg: list[float] | None = None,
         scale: list[float] | float | None = None,
         mirror: list[bool] | None = None,
+        relative: bool = False,
         drop_to_bed: bool = True,
         project_path: str | None = None,
+        live_sync: bool | None = None,
     ) -> dict[str, Any]:
         target = self.resolve_project_path(project_path, must_exist=True)
         state = self._read_3mf_bundle(target)
@@ -1371,7 +1424,10 @@ class ProjectEngine:
         cur_scale = list(dec["scale"])
 
         if rotation_deg is not None:
-            cur_rot = [float(x) for x in rotation_deg]
+            if relative:
+                cur_rot = [cur_rot[i] + float(rotation_deg[i]) for i in range(3)]
+            else:
+                cur_rot = [float(x) for x in rotation_deg]
         if scale is not None:
             if isinstance(scale, (int, float)):
                 cur_scale = [float(scale)] * 3
@@ -1379,24 +1435,174 @@ class ProjectEngine:
                 cur_scale = [float(scale[0]), float(scale[1]), float(scale[2])]
         if mirror is not None:
             for i in range(3):
-                if mirror[i]:
-                    cur_scale[i] = -abs(cur_scale[i])
-                else:
-                    cur_scale[i] = abs(cur_scale[i])
+                cur_scale[i] = -abs(cur_scale[i]) if mirror[i] else abs(cur_scale[i])
         if offset_mm is not None:
-            cur_offset = [float(offset_mm[0]), float(offset_mm[1]), float(offset_mm[2])]
+            if relative:
+                cur_offset = [cur_offset[i] + float(offset_mm[i]) for i in range(3)]
+            else:
+                cur_offset = [float(offset_mm[0]), float(offset_mm[1]), float(offset_mm[2])]
 
         m = _recompose_from_parts([0.0, 0.0, 0.0], cur_rot, cur_scale)
-        bmin, _ = obj["mesh"].bounds(m)
-        m[0, 3] = cur_offset[0]
-        m[1, 3] = cur_offset[1]
-        m[2, 3] = float(-bmin[2]) if drop_to_bed else cur_offset[2]
+        bmin, bmax = obj["mesh"].bounds(m)
+        if position_mm is not None:
+            cx_local = 0.5 * float(bmin[0] + bmax[0])
+            cy_local = 0.5 * float(bmin[1] + bmax[1])
+            m[0, 3] = float(position_mm[0]) - cx_local
+            m[1, 3] = float(position_mm[1]) - cy_local
+            if len(position_mm) >= 3 and not drop_to_bed:
+                m[2, 3] = float(position_mm[2]) - float(bmin[2])
+            else:
+                m[2, 3] = float(-bmin[2]) if drop_to_bed else cur_offset[2]
+        else:
+            m[0, 3] = cur_offset[0]
+            m[1, 3] = cur_offset[1]
+            m[2, 3] = float(-bmin[2]) if drop_to_bed else cur_offset[2]
         inst["matrix"] = m
 
         self._write_3mf_bundle(target, state)
+        summary = self._summarize_objects(state)[object_index]
+        inst_sum = summary["instances"][instance_index]
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[
+                (
+                    "slicer.transformObject",
+                    {
+                        "object_index": object_index,
+                        "instance_index": instance_index,
+                        "rotation_deg": inst_sum["rotation_deg"],
+                        "scale": inst_sum["scale"],
+                        "position_mm": inst_sum["bed_center_xy_mm"],
+                        "ensure_on_bed": drop_to_bed,
+                    },
+                )
+            ],
+        )
         return {
             "project_path": str(target),
-            "object": self._summarize_objects(state)[object_index],
+            "object": summary,
+            "live_sync": sync_res,
+        }
+
+    def object_move(
+        self,
+        object_index: int = 0,
+        instance_index: int = 0,
+        position_mm: list[float] | None = None,
+        delta_mm: list[float] | None = None,
+        center_on_bed: bool = False,
+        align: str | None = None,
+        margin_mm: float = 10.0,
+        rotation_deg: list[float] | None = None,
+        axis: str | None = None,
+        angle_deg: float | None = None,
+        relative_rotation: bool = False,
+        drop_to_bed: bool = True,
+        project_path: str | None = None,
+        live_sync: bool | None = None,
+    ) -> dict[str, Any]:
+        """Move and optionally rotate an object on the bed using exact XY bounding-box center placement."""
+        target = self.resolve_project_path(project_path, must_exist=True)
+        state = self._read_3mf_bundle(target)
+        obj, inst = self._get_object_and_instance(state, object_index, instance_index)
+        dec = _decompose_matrix(inst["matrix"])
+        scale = list(dec["scale"])
+
+        old_min, old_max = obj["mesh"].bounds(inst["matrix"])
+        cur_cx = 0.5 * float(old_min[0] + old_max[0])
+        cur_cy = 0.5 * float(old_min[1] + old_max[1])
+        cur_minz = float(old_min[2])
+
+        # Compute target rotation matrix first (around object XY center)
+        A = inst["matrix"][:3, :3]
+        R_cur = np.column_stack([A[:, 0] / scale[0], A[:, 1] / scale[1], A[:, 2] / scale[2]])
+        if rotation_deg is not None:
+            rvec = [float(rotation_deg[0]), float(rotation_deg[1]), float(rotation_deg[2])]
+            R_in = euler_deg_to_rot3(*rvec)
+            R_final = (R_in @ R_cur) if relative_rotation else R_in
+        elif axis is not None and angle_deg is not None:
+            ax = axis.strip().upper()
+            rvec = [
+                float(angle_deg) if ax == "X" else 0.0,
+                float(angle_deg) if ax == "Y" else 0.0,
+                float(angle_deg) if ax == "Z" else 0.0,
+            ]
+            R_in = euler_deg_to_rot3(*rvec)
+            R_final = (R_in @ R_cur) if relative_rotation else R_in
+        else:
+            R_final = R_cur
+
+        m = compose_transform(scale=scale, rot3=R_final, translation=(0.0, 0.0, 0.0))
+        bmin, bmax = obj["mesh"].bounds(m)
+        local_cx = 0.5 * float(bmin[0] + bmax[0])
+        local_cy = 0.5 * float(bmin[1] + bmax[1])
+        size_x = float(bmax[0] - bmin[0])
+        size_y = float(bmax[1] - bmin[1])
+        bed_w, bed_d = self._bed_dimensions(state["project_settings"])
+
+        target_cx, target_cy = cur_cx, cur_cy
+        target_minz = 0.0 if drop_to_bed else cur_minz
+
+        if center_on_bed or (align and align.strip().lower() == "center"):
+            target_cx = 0.5 * bed_w
+            target_cy = 0.5 * bed_d
+        elif align:
+            al = align.strip().lower()
+            mgn = float(margin_mm)
+            if al == "front_left":
+                target_cx, target_cy = mgn + 0.5 * size_x, mgn + 0.5 * size_y
+            elif al == "front_right":
+                target_cx, target_cy = bed_w - mgn - 0.5 * size_x, mgn + 0.5 * size_y
+            elif al == "back_left":
+                target_cx, target_cy = mgn + 0.5 * size_x, bed_d - mgn - 0.5 * size_y
+            elif al == "back_right":
+                target_cx, target_cy = bed_w - mgn - 0.5 * size_x, bed_d - mgn - 0.5 * size_y
+            else:
+                raise ValueError(
+                    f"Unknown align '{align}'. Supported: center, front_left, front_right, back_left, back_right."
+                )
+
+        if position_mm is not None:
+            target_cx = float(position_mm[0])
+            target_cy = float(position_mm[1])
+            if len(position_mm) >= 3 and not drop_to_bed:
+                target_minz = float(position_mm[2])
+
+        if delta_mm is not None:
+            target_cx += float(delta_mm[0])
+            target_cy += float(delta_mm[1])
+            if len(delta_mm) >= 3 and not drop_to_bed:
+                target_minz += float(delta_mm[2])
+
+        m[0, 3] = target_cx - local_cx
+        m[1, 3] = target_cy - local_cy
+        m[2, 3] = target_minz - float(bmin[2])
+        inst["matrix"] = m
+
+        self._write_3mf_bundle(target, state)
+        summary = self._summarize_objects(state)[object_index]
+        inst_sum = summary["instances"][instance_index]
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[
+                (
+                    "slicer.moveObject",
+                    {
+                        "object_index": object_index,
+                        "instance_index": instance_index,
+                        "rotation_deg": inst_sum["rotation_deg"],
+                        "position_mm": inst_sum["bed_center_xy_mm"],
+                        "ensure_on_bed": drop_to_bed,
+                    },
+                )
+            ],
+        )
+        return {
+            "project_path": str(target),
+            "object": summary,
+            "live_sync": sync_res,
         }
 
     def _arrange_state_in_place(self, state: dict[str, Any], plate_id: int = 1, spacing_mm: float = 6.0) -> None:
@@ -1420,12 +1626,23 @@ class ProjectEngine:
             inst["matrix"][1, 3] += float(cy - cur_cy)
             inst["matrix"][2, 3] -= float(bmin[2])  # Ensure Z=0
 
-    def object_arrange(self, plate_id: int = 1, spacing_mm: float = 6.0, project_path: str | None = None) -> dict[str, Any]:
+    def object_arrange(
+        self,
+        plate_id: int = 1,
+        spacing_mm: float = 6.0,
+        project_path: str | None = None,
+        live_sync: bool | None = None,
+    ) -> dict[str, Any]:
         target = self.resolve_project_path(project_path, must_exist=True)
         state = self._read_3mf_bundle(target)
         self._arrange_state_in_place(state, plate_id=plate_id, spacing_mm=spacing_mm)
         self._write_3mf_bundle(target, state)
-        return {"project_path": str(target), "objects": self._summarize_objects(state)}
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[("slicer.arrangeObjects", {})],
+        )
+        return {"project_path": str(target), "objects": self._summarize_objects(state), "live_sync": sync_res}
 
     # ---- Filament control ----
 
@@ -1456,6 +1673,7 @@ class ProjectEngine:
         self,
         slots: list[dict[str, Any]],
         project_path: str | None = None,
+        live_sync: bool | None = None,
     ) -> dict[str, Any]:
         """Set presets, colors, types, or overrides on filament slots 1..N."""
         target = self.resolve_project_path(project_path, must_exist=True)
@@ -1472,17 +1690,22 @@ class ProjectEngine:
             cur_colors.append("#FFFFFF")
 
         per_slot_overrides: dict[int, dict[str, Any]] = {}
+        native_calls: list[tuple[str, dict[str, Any]]] = []
         for idx, s in enumerate(slots):
             slot_num = int(s.get("slot", idx + 1))
             if slot_num < 1:
                 raise ValueError("slot must be >= 1")
             s_idx = slot_num - 1
+            call_payload: dict[str, Any] = {"slot": slot_num}
             if "preset" in s and s["preset"]:
                 cur_presets[s_idx] = s["preset"]
+                call_payload["preset"] = s["preset"]
             if "color" in s and s["color"]:
                 cur_colors[s_idx] = s["color"]
+                call_payload["color"] = s["color"]
             if "overrides" in s and isinstance(s["overrides"], dict):
                 per_slot_overrides[s_idx] = s["overrides"]
+            native_calls.append(("slicer.setFilament", call_payload))
 
         self._apply_filament_slots_to_settings(ps, cur_presets, cur_colors)
         for s_idx, ov in per_slot_overrides.items():
@@ -1500,7 +1723,10 @@ class ProjectEngine:
                     ps[key] = arr_new
 
         self._write_3mf_bundle(target, state)
-        return self.filament_list_slots(project_path=str(target))
+        sync_res = self._maybe_live_sync(target, live_sync=live_sync, native_calls=native_calls)
+        res = self.filament_list_slots(project_path=str(target))
+        res["live_sync"] = sync_res
+        return res
 
     def filament_assign_to_object(
         self,
@@ -1645,11 +1871,13 @@ class ProjectEngine:
         self,
         parameters: dict[str, Any],
         project_path: str | None = None,
+        live_sync: bool | None = None,
     ) -> dict[str, Any]:
         target = self.resolve_project_path(project_path, must_exist=True)
         state = self._read_3mf_bundle(target)
         ps = state["project_settings"]
         applied: dict[str, Any] = {}
+        ipc_values: dict[str, Any] = {}
 
         for raw_k, raw_v in parameters.items():
             key = self.registry.resolve_key(raw_k)
@@ -1661,6 +1889,7 @@ class ProjectEngine:
                 ps[key] = [str(val)] * n
             else:
                 ps[key] = val
+            ipc_values[key] = ps[key][0] if isinstance(ps[key], list) and ps[key] else ps[key]
             applied[key] = {
                 "requested_key": raw_k,
                 "label_fr": pdef.label_fr if pdef else "",
@@ -1668,7 +1897,12 @@ class ProjectEngine:
             }
 
         self._write_3mf_bundle(target, state)
-        return {"project_path": str(target), "applied": applied}
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[("slicer.setConfig", {"scope": "print", "values": ipc_values})],
+        )
+        return {"project_path": str(target), "applied": applied, "live_sync": sync_res}
 
     def profile_select(
         self,
@@ -1676,10 +1910,12 @@ class ProjectEngine:
         printer_profile: str | None = None,
         filament_profiles: list[str] | None = None,
         project_path: str | None = None,
+        live_sync: bool | None = None,
     ) -> dict[str, Any]:
         target = self.resolve_project_path(project_path, must_exist=True)
         state = self._read_3mf_bundle(target)
         ps = state["project_settings"]
+        native_calls: list[tuple[str, dict[str, Any]]] = []
 
         if printer_profile:
             resolved = self.registry.resolve_profile("printer", printer_profile)
@@ -1687,6 +1923,7 @@ class ProjectEngine:
                 if not k.startswith("_") and k not in {"type", "name", "inherits", "instantiation", "from", "setting_id"}:
                     ps[k] = v
             ps["printer_settings_id"] = resolved["name"]
+            native_calls.append(("slicer.selectPreset", {"kind": "printer", "name": resolved["name"]}))
 
         if print_profile:
             resolved = self.registry.resolve_profile("print", print_profile)
@@ -1694,16 +1931,21 @@ class ProjectEngine:
                 if not k.startswith("_") and k not in {"type", "name", "inherits", "instantiation", "from", "setting_id"}:
                     ps[k] = v
             ps["print_settings_id"] = resolved["name"]
+            native_calls.append(("slicer.selectPreset", {"kind": "print", "name": resolved["name"]}))
 
         if filament_profiles:
             self._apply_filament_slots_to_settings(ps, filament_profiles)
+            for idx, fname in enumerate(ps.get("filament_settings_id", [])):
+                native_calls.append(("slicer.selectPreset", {"kind": "filament", "slot": idx + 1, "name": fname}))
 
         self._write_3mf_bundle(target, state)
+        sync_res = self._maybe_live_sync(target, live_sync=live_sync, native_calls=native_calls)
         return {
             "project_path": str(target),
             "printer_profile": ps.get("printer_settings_id"),
             "print_profile": ps.get("print_settings_id"),
             "filament_profiles": ps.get("filament_settings_id", []),
+            "live_sync": sync_res,
         }
 
     # ---- Slicing & Exporting ----
@@ -2031,6 +2273,7 @@ class ProjectEngine:
         parameters: dict[str, Any],
         object_index: int = 0,
         project_path: str | None = None,
+        live_sync: bool | None = None,
     ) -> dict[str, Any]:
         target = self.resolve_project_path(project_path, must_exist=True)
         state = self._read_3mf_bundle(target)
@@ -2043,11 +2286,17 @@ class ProjectEngine:
             cfg[key] = str(val)
             applied[key] = cfg[key]
         self._write_3mf_bundle(target, state)
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[("slicer.setObjectConfig", {"object_index": object_index, "values": applied})],
+        )
         return {
             "project_path": str(target),
             "object_index": object_index,
             "applied": applied,
             "parameters": cfg,
+            "live_sync": sync_res,
         }
 
     def object_parts_list(self, object_index: int = 0, project_path: str | None = None) -> dict[str, Any]:
@@ -2353,12 +2602,365 @@ class ProjectEngine:
 
     # ---- 2.4 GUI Live Sync Status & Bridge ----
 
+    def _maybe_live_sync(
+        self,
+        target: Path,
+        *,
+        live_sync: bool | None = None,
+        native_calls: list[tuple[str, dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Push mutations immediately to ElegooSlicer GUI when native SlicerIPC or explicit sync is enabled."""
+        if live_sync is False or (live_sync is None and self.live_sync_mode == "off"):
+            return {"synced": False, "mode": "off"}
+
+        try:
+            if native_calls and self.ipc.supports_slicer_namespace():
+                results = []
+                for method, params in native_calls:
+                    results.append({"method": method, "result": self.ipc.call(method, params)})
+                return {"synced": True, "mode": "native_live_ipc", "calls": results}
+        except (IPCError, OSError) as exc:
+            if live_sync is not True and self.live_sync_mode != "always":
+                return {"synced": False, "mode": "ipc_error", "error": str(exc)}
+
+        if live_sync is True or (live_sync is None and self.live_sync_mode == "always"):
+            try:
+                gui_res = send_project_to_running_gui(target)
+                return {"synced": True, "mode": gui_res["method"], "result": gui_res}
+            except Exception as exc:
+                return {"synced": False, "mode": "gui_sync_error", "error": str(exc)}
+
+        return {
+            "synced": False,
+            "mode": "native_unavailable",
+            "hint": "Pass live_sync=true or call gui_open_project to reload in official ElegooSlicer GUI.",
+        }
+
+    def gui_live_sync_mode(self, mode: str | None = None) -> dict[str, Any]:
+        """Get or configure automatic GUI live sync mode ('off', 'native', 'always')."""
+        if mode is not None:
+            norm = mode.strip().lower()
+            if norm not in {"off", "native", "always"}:
+                raise ValueError("mode must be 'off', 'native', or 'always'")
+            self.live_sync_mode = norm
+        return {
+            "live_sync_mode": self.live_sync_mode,
+            "native_slicer_ipc_available": self.ipc.supports_slicer_namespace() if self.ipc.is_available() else False,
+        }
+
+    def gui_notify(self, message: str) -> dict[str, Any]:
+        """Show a toast notification banner inside ElegooSlicer UI (requires SlicerIPC build)."""
+        if self.ipc.is_available() and self.ipc.supports_slicer_namespace():
+            res = self.ipc.call("slicer.notify", {"message": message})
+            return {"sent": bool(res.get("ok", True)), "mode": "native_live_ipc", "result": res}
+        return {"sent": False, "reason": "Requires ElegooSlicer build with SlicerIPC (slicer.notify)."}
+
+    def gui_screenshot(
+        self,
+        width: int = 800,
+        height: int = 600,
+        output_path: str | None = None,
+        project_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Capture live OpenGL 3D canvas screenshot via SlicerIPC, or fall back to software plate PNG preview."""
+        if self.ipc.is_available() and self.ipc.supports_slicer_namespace():
+            params: dict[str, Any] = {"width": int(width), "height": int(height)}
+            if output_path:
+                params["output_path"] = str(Path(output_path).expanduser().resolve())
+            res = self.ipc.call("slicer.screenshot", params)
+            b64 = res.get("base64_png", "")
+            out: dict[str, Any] = {
+                "source": "native_opengl",
+                "width": res.get("width", width),
+                "height": res.get("height", height),
+                "output_path": res.get("output_path") or None,
+            }
+            if b64:
+                out["_mcp_images"] = [{"base64": b64, "mime_type": "image/png"}]
+            return out
+
+        fallback = self.preview_plate(width=width, height=height, output_path=output_path, project_path=project_path)
+        fallback["source"] = "software_plate_preview"
+        return fallback
+
+    def project_undo(self, project_path: str | None = None, live_sync: bool | None = None) -> dict[str, Any]:
+        """Revert the last `.3mf` modification recorded in this MCP session."""
+        target = self.resolve_project_path(project_path, must_exist=True)
+        key = str(target.resolve())
+        undo_stack = self._undo_stacks.get(key) or []
+        if not undo_stack:
+            return {"ok": False, "reason": "Nothing to undo for this project", "project_path": str(target), "undo_available": 0, "redo_available": len(self._redo_stacks.get(key) or [])}
+
+        prev_bytes = undo_stack.pop()
+        self._redo_stacks.setdefault(key, []).append(target.read_bytes())
+        self._suppress_undo_record = True
+        try:
+            tmp = target.with_suffix(".3mf.tmp")
+            tmp.write_bytes(prev_bytes)
+            tmp.replace(target)
+        finally:
+            self._suppress_undo_record = False
+
+        state = self._read_3mf_bundle(target)
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[("slicer.openProject", {"path": str(target), "suppress_warnings": True})],
+        )
+        return {
+            "ok": True,
+            "project_path": str(target),
+            "undo_available": len(undo_stack),
+            "redo_available": len(self._redo_stacks.get(key) or []),
+            "objects_count": len(state["objects"]),
+            "live_sync": sync_res,
+        }
+
+    def project_redo(self, project_path: str | None = None, live_sync: bool | None = None) -> dict[str, Any]:
+        """Re-apply a previously undone `.3mf` modification."""
+        target = self.resolve_project_path(project_path, must_exist=True)
+        key = str(target.resolve())
+        redo_stack = self._redo_stacks.get(key) or []
+        if not redo_stack:
+            return {"ok": False, "reason": "Nothing to redo for this project", "project_path": str(target), "undo_available": len(self._undo_stacks.get(key) or []), "redo_available": 0}
+
+        next_bytes = redo_stack.pop()
+        self._undo_stacks.setdefault(key, []).append(target.read_bytes())
+        self._suppress_undo_record = True
+        try:
+            tmp = target.with_suffix(".3mf.tmp")
+            tmp.write_bytes(next_bytes)
+            tmp.replace(target)
+        finally:
+            self._suppress_undo_record = False
+
+        state = self._read_3mf_bundle(target)
+        sync_res = self._maybe_live_sync(
+            target,
+            live_sync=live_sync,
+            native_calls=[("slicer.openProject", {"path": str(target), "suppress_warnings": True})],
+        )
+        return {
+            "ok": True,
+            "project_path": str(target),
+            "undo_available": len(self._undo_stacks.get(key) or []),
+            "redo_available": len(redo_stack),
+            "objects_count": len(state["objects"]),
+            "live_sync": sync_res,
+        }
+
+    def project_preflight_check(
+        self,
+        project_path: str | None = None,
+        check_printer_canvas: bool = True,
+    ) -> dict[str, Any]:
+        """Run pre-print geometry, clearance, support/overhang, and filament sanity checks."""
+        target = self.resolve_project_path(project_path, must_exist=True)
+        state = self._read_3mf_bundle(target)
+        ps = state["project_settings"]
+        bed_w, bed_d = self._bed_dimensions(ps)
+        try:
+            max_z = float(ps.get("printable_height", 256.0))
+        except Exception:
+            max_z = 256.0
+
+        errors: list[dict[str, Any]] = []
+        warnings: list[dict[str, Any]] = []
+        objects = state["objects"]
+
+        if not objects:
+            warnings.append({"code": "EMPTY_PLATE", "message": "Project has no objects on any build plate."})
+
+        plate_boxes: dict[int, list[tuple[int, int, str, float, float, float, float]]] = {}
+        slot_count = max(1, len(ps.get("filament_settings_id") or []))
+        enable_support = str(ps.get("enable_support", "0")).strip().lower() in {"1", "true", "yes"}
+        print_seq = str(ps.get("print_sequence", "by layer")).strip().lower()
+
+        for idx, obj in enumerate(objects):
+            ext_slot = int(obj.get("extruder", 1) or 1)
+            if ext_slot < 1 or ext_slot > slot_count:
+                errors.append({
+                    "code": "INVALID_FILAMENT_SLOT",
+                    "object_index": idx,
+                    "object_name": obj["name"],
+                    "message": f"Assigned filament slot {ext_slot} exceeds configured slots (1..{slot_count}).",
+                })
+
+            for i_idx, inst in enumerate(obj["instances"]):
+                if not inst.get("printable", True):
+                    continue
+                bmin, bmax = obj["mesh"].bounds(inst["matrix"])
+                pid = int(inst.get("plate_id", 1))
+                if bmin[0] < -0.5 or bmax[0] > bed_w + 0.5 or bmin[1] < -0.5 or bmax[1] > bed_d + 0.5 or bmax[2] > max_z + 0.5:
+                    errors.append({
+                        "code": "OUT_OF_BED",
+                        "object_index": idx,
+                        "instance_index": i_idx,
+                        "plate_id": pid,
+                        "bbox_min_mm": [round(float(x), 2) for x in bmin],
+                        "bbox_max_mm": [round(float(x), 2) for x in bmax],
+                        "bed_mm": [bed_w, bed_d, max_z],
+                        "message": f"Object '{obj['name']}' extends outside printable volume ({bed_w}x{bed_d}x{max_z} mm).",
+                    })
+                if bmin[2] > 0.2:
+                    warnings.append({
+                        "code": "FLOATING_OBJECT",
+                        "object_index": idx,
+                        "instance_index": i_idx,
+                        "z_min_mm": round(float(bmin[2]), 3),
+                        "message": f"Object '{obj['name']}' floats {bmin[2]:.2f} mm above bed Z=0.",
+                    })
+                plate_boxes.setdefault(pid, []).append(
+                    (idx, i_idx, obj["name"], float(bmin[0]), float(bmin[1]), float(bmax[0]), float(bmax[1]))
+                )
+
+                if not enable_support:
+                    try:
+                        faces = detect_printable_faces(obj["mesh"], current_matrix=inst["matrix"], min_area_mm2=5.0, top_n=10)
+                        bottom = min(faces, key=lambda f: f["normal"][2]) if faces else None
+                        if bottom and bottom["normal"][2] < -0.9 and bottom["overhang_ratio"] > 0.35:
+                            warnings.append({
+                                "code": "OVERHANG_NO_SUPPORT",
+                                "object_index": idx,
+                                "overhang_ratio": round(float(bottom["overhang_ratio"]), 3),
+                                "message": f"Object '{obj['name']}' has {bottom['overhang_ratio']*100:.0f}% overhangs with supports disabled.",
+                            })
+                    except Exception:
+                        pass
+
+        # Pairwise collision & by-object clearance checks
+        clearance_req = 40.0 if "object" in print_seq else 0.0
+        for pid, boxes in plate_boxes.items():
+            for a_i in range(len(boxes)):
+                o1, _, n1, ax0, ay0, ax1, ay1 = boxes[a_i]
+                for b_i in range(a_i + 1, len(boxes)):
+                    o2, _, n2, bx0, by0, bx1, by1 = boxes[b_i]
+                    ox = min(ax1, bx1) - max(ax0, bx0)
+                    oy = min(ay1, by1) - max(ay0, by0)
+                    if ox > 0.2 and oy > 0.2:
+                        errors.append({
+                            "code": "OBJECT_COLLISION",
+                            "plate_id": pid,
+                            "objects": [o1, o2],
+                            "message": f"Objects '{n1}' (#{o1}) and '{n2}' (#{o2}) overlap on plate {pid}.",
+                        })
+                    elif clearance_req > 0:
+                        dx = max(0.0, max(ax0 - bx1, bx0 - ax1))
+                        dy = max(0.0, max(ay0 - by1, by0 - ay1))
+                        dist = (dx * dx + dy * dy) ** 0.5
+                        if dist < clearance_req:
+                            warnings.append({
+                                "code": "BY_OBJECT_CLEARANCE",
+                                "plate_id": pid,
+                                "objects": [o1, o2],
+                                "gap_mm": round(dist, 2),
+                                "message": f"By-object mode active: gap between '{n1}' and '{n2}' is {dist:.1f}mm (< {clearance_req:.0f}mm).",
+                            })
+
+        # Optional live CANVAS check
+        canvas_status: dict[str, Any] = {"checked": False}
+        if check_printer_canvas and self.ipc.is_available():
+            try:
+                pid = self.ipc.get_selected_printer()
+                if pid:
+                    mms = self.ipc.get_printer_mms_info(pid)
+                    canvas_status = {"checked": True, "printer_id": pid, "mms": mms}
+            except Exception as exc:
+                canvas_status = {"checked": False, "error": str(exc)}
+
+        return {
+            "ok": len(errors) == 0,
+            "project_path": str(target),
+            "errors": errors,
+            "warnings": warnings,
+            "checks": {
+                "bed_dimensions_mm": [bed_w, bed_d, max_z],
+                "objects_count": len(objects),
+                "filament_slots_count": slot_count,
+                "print_sequence": ps.get("print_sequence", "by layer"),
+                "enable_support": enable_support,
+                "canvas": canvas_status,
+            },
+        }
+
+    def preview_gcode_layer(
+        self,
+        gcode_path: str | None = None,
+        layer_index: int | None = None,
+        z_mm: float | None = None,
+        plate_id: int = 1,
+        width: int = 720,
+        height: int = 720,
+        show_travels: bool = True,
+        output_path: str | None = None,
+        project_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Render a PNG toolpath preview for a specific layer of a `.gcode` or `.gcode.3mf` file."""
+        target_proj = self.resolve_project_path(project_path, must_exist=True) if (project_path or self._active_project) else None
+        bed = (256.0, 256.0)
+        if target_proj and target_proj.exists():
+            state = self._read_3mf_bundle(target_proj)
+            bed = self._bed_dimensions(state["project_settings"])
+
+        src_path: Path | None = Path(gcode_path).expanduser().resolve() if gcode_path else None
+        if src_path is None and target_proj is not None:
+            search_dirs = [self.workspace_dir / "slices" / target_proj.stem, target_proj.parent]
+            candidates: list[Path] = []
+            for d in search_dirs:
+                if d.exists():
+                    candidates.extend(sorted(d.glob("*.gcode.3mf")))
+                    candidates.extend(sorted(d.glob("*.gcode")))
+            if candidates:
+                src_path = max(candidates, key=lambda p: p.stat().st_mtime)
+        if src_path is None or not src_path.exists():
+            raise FileNotFoundError(
+                "No sliced .gcode or .gcode.3mf found. Pass gcode_path or run slice_project first."
+            )
+
+        if src_path.suffix.lower() == ".3mf":
+            gcode_text = ""
+            with zipfile.ZipFile(src_path, "r") as zf:
+                preferred = f"Metadata/plate_{plate_id}.gcode"
+                names = zf.namelist()
+                entry = preferred if preferred in names else next((n for n in names if n.lower().endswith(".gcode")), None)
+                if not entry:
+                    raise FileNotFoundError(f"No .gcode entry found inside {src_path}")
+                gcode_text = zf.read(entry).decode("utf-8", errors="replace")
+        else:
+            gcode_text = src_path.read_text(encoding="utf-8", errors="replace")
+
+        out_p = Path(output_path).expanduser().resolve() if output_path else None
+        rendered = render_gcode_layer_png(
+            gcode_text=gcode_text,
+            layer_index=layer_index,
+            z_mm=z_mm,
+            width=width,
+            height=height,
+            bed_size=bed,
+            show_travels=show_travels,
+            output_path=out_p,
+        )
+        return {
+            "source_file": str(src_path),
+            "layer_index": rendered["layer_index"],
+            "total_layers": rendered["total_layers"],
+            "z_mm": rendered["z_mm"],
+            "extrusion_segments": rendered["extrusion_segments"],
+            "travel_segments": rendered["travel_segments"],
+            "types_present": rendered["types_present"],
+            "width": rendered["width"],
+            "height": rendered["height"],
+            "output_path": rendered["output_path"],
+            "_mcp_images": [{"base64": rendered["base64"], "mime_type": "image/png"}],
+        }
+
     def gui_sync_status(self) -> dict[str, Any]:
         ipc_up = self.ipc.is_available()
         native_slicer_ipc = self.ipc.supports_slicer_namespace() if ipc_up else False
         return {
             "ipc_connected": ipc_up,
             "native_slicer_ipc_available": native_slicer_ipc,
+            "live_sync_mode": self.live_sync_mode,
             "active_project_path": str(self._active_project) if self._active_project else None,
             "sync_mode": "native_live_ipc" if native_slicer_ipc else "file_3mf_and_wm_copydata",
         }

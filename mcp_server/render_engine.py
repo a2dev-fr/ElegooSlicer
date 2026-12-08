@@ -36,6 +36,8 @@ _FONT_5X7: dict[str, tuple[str, ...]] = {
     "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
     ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
     ":": ("00000", "01100", "01100", "00000", "01100", "01100", "00000"),
+    "/": ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
     " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
 }
 
@@ -322,6 +324,233 @@ def render_plate_preview(
     }
 
 
+def _feature_color(ftype: str) -> tuple[int, int, int]:
+    low = ftype.strip().lower()
+    if "outer" in low or "exter" in low:
+        return (255, 140, 40)
+    if "inner" in low or "inter" in low or "perimeter" in low or "wall" in low:
+        return (245, 208, 66)
+    if "top" in low or "bottom" in low or "solid" in low or "ironing" in low or "surface" in low:
+        return (64, 196, 255)
+    if "infill" in low or "fill" in low or "remplissage" in low:
+        return (235, 87, 87)
+    if "support" in low:
+        return (72, 214, 128)
+    if "skirt" in low or "brim" in low or "jupe" in low or "bordure" in low:
+        return (110, 145, 255)
+    return (220, 220, 220)
+
+
+def render_gcode_layer_png(
+    gcode_text: str,
+    layer_index: int | None = None,
+    z_mm: float | None = None,
+    width: int = 720,
+    height: int = 720,
+    bed_size: tuple[float, float] = (256.0, 256.0),
+    show_travels: bool = True,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Parse toolpaths from sliced G-code and render a color-coded 2D PNG of a layer."""
+    import re
+
+    layers: list[dict[str, Any]] = []
+    cur_layer: dict[str, Any] = {"z_mm": 0.0, "segments": [], "types": set()}
+    x = y = z = e = 0.0
+    rel_xyz = False
+    rel_e = False
+    cur_type = "Unknown"
+    has_layer_markers = False
+
+    def flush_layer() -> None:
+        nonlocal cur_layer
+        if cur_layer["segments"]:
+            layers.append(cur_layer)
+        cur_layer = {"z_mm": z, "segments": [], "types": set()}
+
+    num_pat = re.compile(r"([XYZExyze])([-+]?\d*\.?\d+)")
+
+    for raw_line in gcode_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(";"):
+            low = line[1:].strip().lower()
+            if low.startswith("layer_change") or low.startswith("layer:"):
+                has_layer_markers = True
+                flush_layer()
+                continue
+            if low.startswith("z:"):
+                try:
+                    z = float(low.split(":", 1)[1].strip())
+                    cur_layer["z_mm"] = z
+                except ValueError:
+                    pass
+                continue
+            if low.startswith("type:") or low.startswith("feature:"):
+                cur_type = line.split(":", 1)[1].strip()
+                continue
+            continue
+
+        code = line.split(";", 1)[0].strip()
+        if not code:
+            continue
+        upper = code.upper()
+        cmd = upper.split(None, 1)[0]
+        if cmd == "G90":
+            rel_xyz = False
+            continue
+        if cmd == "G91":
+            rel_xyz = True
+            continue
+        if cmd == "M82":
+            rel_e = False
+            continue
+        if cmd == "M83":
+            rel_e = True
+            continue
+        if cmd == "G92":
+            for axis_ch, val_s in num_pat.findall(upper):
+                if axis_ch.upper() == "E":
+                    e = float(val_s)
+                elif axis_ch.upper() == "X":
+                    x = float(val_s)
+                elif axis_ch.upper() == "Y":
+                    y = float(val_s)
+                elif axis_ch.upper() == "Z":
+                    z = float(val_s)
+            continue
+        if cmd not in {"G0", "G1"}:
+            continue
+
+        nx, ny, nz, ne = x, y, z, e
+        had_e = False
+        for axis_ch, val_s in num_pat.findall(upper):
+            val = float(val_s)
+            ax = axis_ch.upper()
+            if ax == "X":
+                nx = x + val if rel_xyz else val
+            elif ax == "Y":
+                ny = y + val if rel_xyz else val
+            elif ax == "Z":
+                nz = z + val if rel_xyz else val
+            elif ax == "E":
+                ne = e + val if rel_e else val
+                had_e = True
+
+        if not has_layer_markers and nz > cur_layer["z_mm"] + 1e-4 and cur_layer["segments"]:
+            z = nz
+            flush_layer()
+        elif abs(nz - z) > 1e-6:
+            z = nz
+            if cur_layer["z_mm"] == 0.0:
+                cur_layer["z_mm"] = z
+
+        de = (ne - e) if had_e else 0.0
+        if abs(nx - x) > 1e-6 or abs(ny - y) > 1e-6:
+            is_extrude = de > 1e-6
+            if is_extrude:
+                cur_layer["types"].add(cur_type)
+            cur_layer["segments"].append((x, y, nx, ny, is_extrude, cur_type))
+
+        x, y, e = nx, ny, ne
+
+    flush_layer()
+    if not layers:
+        raise ValueError("No toolpath layers with XY moves found in the supplied G-code.")
+
+    if z_mm is not None:
+        sel_idx = min(range(len(layers)), key=lambda i: abs(layers[i]["z_mm"] - z_mm))
+    elif layer_index is not None:
+        sel_idx = layer_index if layer_index >= 0 else (len(layers) + layer_index)
+        if sel_idx < 0 or sel_idx >= len(layers):
+            raise IndexError(f"layer_index {layer_index} out of range for {len(layers)} layers.")
+    else:
+        sel_idx = len(layers) // 2
+
+    chosen = layers[sel_idx]
+    bed_w, bed_d = max(1.0, float(bed_size[0])), max(1.0, float(bed_size[1]))
+
+    img = np.full((height, width, 3), (24, 27, 34), dtype=np.uint8)
+    margin = 36.0
+    scale = min((width - 2 * margin) / bed_w, (height - 2 * margin) / bed_d)
+    ox = 0.5 * (width - bed_w * scale)
+    oy = 0.5 * (height + bed_d * scale)
+
+    def to_px(wx: float, wy: float) -> tuple[float, float]:
+        return (ox + wx * scale, oy - wy * scale)
+
+    # Subtle 20mm grid
+    grid_col = (40, 46, 56)
+    gx = 0.0
+    while gx <= bed_w + 1e-6:
+        p0 = to_px(gx, 0.0)
+        p1 = to_px(gx, bed_d)
+        _draw_line(img, p0[0], p0[1], p1[0], p1[1], grid_col)
+        gx += 20.0
+    gy = 0.0
+    while gy <= bed_d + 1e-6:
+        p0 = to_px(0.0, gy)
+        p1 = to_px(bed_w, gy)
+        _draw_line(img, p0[0], p0[1], p1[0], p1[1], grid_col)
+        gy += 20.0
+
+    # Bed outline
+    border_col = (95, 110, 130)
+    corners = [to_px(0.0, 0.0), to_px(bed_w, 0.0), to_px(bed_w, bed_d), to_px(0.0, bed_d)]
+    for i in range(4):
+        c0, c1 = corners[i], corners[(i + 1) % 4]
+        _draw_line(img, c0[0], c0[1], c1[0], c1[1], border_col)
+
+    travel_segs = 0
+    extrude_segs = 0
+    if show_travels:
+        for sx0, sy0, sx1, sy1, is_ext, _t in chosen["segments"]:
+            if not is_ext:
+                travel_segs += 1
+                p0 = to_px(sx0, sy0)
+                p1 = to_px(sx1, sy1)
+                _draw_line(img, p0[0], p0[1], p1[0], p1[1], (75, 85, 98))
+    else:
+        travel_segs = sum(1 for s in chosen["segments"] if not s[4])
+
+    for sx0, sy0, sx1, sy1, is_ext, seg_type in chosen["segments"]:
+        if is_ext:
+            extrude_segs += 1
+            p0 = to_px(sx0, sy0)
+            p1 = to_px(sx1, sy1)
+            _draw_line(img, p0[0], p0[1], p1[0], p1[1], _feature_color(seg_type))
+
+    _draw_text_pill(
+        img,
+        min(width // 2, 130),
+        18,
+        f"L{sel_idx + 1}/{len(layers)} Z:{chosen['z_mm']:.2f}",
+        fg=(240, 245, 255),
+        bg=(34, 40, 52),
+        scale=2,
+    )
+
+    png_bytes = encode_png_rgb(img)
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(png_bytes)
+
+    return {
+        "width": width,
+        "height": height,
+        "png_bytes": png_bytes,
+        "base64": base64.b64encode(png_bytes).decode("ascii"),
+        "output_path": str(output_path) if output_path else None,
+        "layer_index": sel_idx,
+        "total_layers": len(layers),
+        "z_mm": round(float(chosen["z_mm"]), 4),
+        "extrusion_segments": extrude_segs,
+        "travel_segments": travel_segs,
+        "types_present": sorted(chosen["types"]),
+    }
+
+
 def render_object_faces(
     mesh: TriangleMeshData,
     matrix: np.ndarray,
@@ -417,4 +646,231 @@ def render_object_faces(
         "png_bytes": png_bytes,
         "base64": base64.b64encode(png_bytes).decode("ascii"),
         "output_path": str(output_path) if output_path else None,
+    }
+
+
+def _feature_color(ftype: str) -> tuple[int, int, int]:
+    low = ftype.strip().lower()
+    if "outer" in low or "exter" in low:
+        return (255, 140, 40)
+    if "inner" in low or "inter" in low or "perimeter" in low or "wall" in low:
+        return (245, 208, 66)
+    if "top" in low or "bottom" in low or "solid" in low or "ironing" in low or "surface" in low:
+        return (64, 196, 255)
+    if "infill" in low or "fill" in low or "remplissage" in low:
+        return (235, 87, 87)
+    if "support" in low:
+        return (72, 214, 128)
+    if "skirt" in low or "brim" in low or "jupe" in low or "bordure" in low:
+        return (110, 145, 255)
+    return (220, 220, 220)
+
+
+def render_gcode_layer_png(
+    gcode_text: str,
+    layer_index: int | None = None,
+    z_mm: float | None = None,
+    width: int = 720,
+    height: int = 720,
+    bed_size: tuple[float, float] = (256.0, 256.0),
+    show_travels: bool = True,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Parse toolpaths from sliced G-code and render a color-coded 2D PNG of a layer."""
+    import re
+
+    layers: list[dict[str, Any]] = []
+    cur_layer: dict[str, Any] = {"z_mm": 0.0, "segments": [], "types": set()}
+    x = y = z = e = 0.0
+    rel_xyz = False
+    rel_e = False
+    cur_type = "Unknown"
+    has_layer_markers = False
+
+    def flush_layer() -> None:
+        nonlocal cur_layer
+        if cur_layer["segments"]:
+            layers.append(cur_layer)
+        cur_layer = {"z_mm": z, "segments": [], "types": set()}
+
+    num_pat = re.compile(r"([XYZExyze])([-+]?\d*\.?\d+)")
+
+    for raw_line in gcode_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(";"):
+            low = line[1:].strip().lower()
+            if low.startswith("layer_change") or low.startswith("layer:"):
+                has_layer_markers = True
+                flush_layer()
+                continue
+            if low.startswith("z:"):
+                try:
+                    z = float(low.split(":", 1)[1].strip())
+                    cur_layer["z_mm"] = z
+                except ValueError:
+                    pass
+                continue
+            if low.startswith("type:") or low.startswith("feature:"):
+                cur_type = line.split(":", 1)[1].strip()
+                continue
+            continue
+
+        code = line.split(";", 1)[0].strip()
+        if not code:
+            continue
+        upper = code.upper()
+        cmd = upper.split(None, 1)[0]
+        if cmd == "G90":
+            rel_xyz = False
+            continue
+        if cmd == "G91":
+            rel_xyz = True
+            continue
+        if cmd == "M82":
+            rel_e = False
+            continue
+        if cmd == "M83":
+            rel_e = True
+            continue
+        if cmd == "G92":
+            for axis_ch, val_s in num_pat.findall(upper):
+                if axis_ch.upper() == "E":
+                    e = float(val_s)
+                elif axis_ch.upper() == "X":
+                    x = float(val_s)
+                elif axis_ch.upper() == "Y":
+                    y = float(val_s)
+                elif axis_ch.upper() == "Z":
+                    z = float(val_s)
+            continue
+        if cmd not in {"G0", "G1"}:
+            continue
+
+        nx, ny, nz, ne = x, y, z, e
+        had_e = False
+        for axis_ch, val_s in num_pat.findall(upper):
+            val = float(val_s)
+            ax = axis_ch.upper()
+            if ax == "X":
+                nx = x + val if rel_xyz else val
+            elif ax == "Y":
+                ny = y + val if rel_xyz else val
+            elif ax == "Z":
+                nz = z + val if rel_xyz else val
+            elif ax == "E":
+                ne = e + val if rel_e else val
+                had_e = True
+
+        if not has_layer_markers and nz > cur_layer["z_mm"] + 1e-4 and cur_layer["segments"]:
+            z = nz
+            flush_layer()
+        elif abs(nz - z) > 1e-6:
+            z = nz
+            if cur_layer["z_mm"] == 0.0:
+                cur_layer["z_mm"] = z
+
+        de = (ne - e) if had_e else 0.0
+        if abs(nx - x) > 1e-6 or abs(ny - y) > 1e-6:
+            is_extrude = de > 1e-6
+            if is_extrude:
+                cur_layer["types"].add(cur_type)
+            cur_layer["segments"].append((x, y, nx, ny, is_extrude, cur_type))
+
+        x, y, e = nx, ny, ne
+
+    flush_layer()
+    if not layers:
+        raise ValueError("No toolpath layers with XY moves found in the supplied G-code.")
+
+    if z_mm is not None:
+        sel_idx = min(range(len(layers)), key=lambda i: abs(layers[i]["z_mm"] - z_mm))
+    elif layer_index is not None:
+        sel_idx = layer_index if layer_index >= 0 else (len(layers) + layer_index)
+        if sel_idx < 0 or sel_idx >= len(layers):
+            raise IndexError(f"layer_index {layer_index} out of range for {len(layers)} layers.")
+    else:
+        sel_idx = len(layers) // 2
+
+    chosen = layers[sel_idx]
+    bed_w, bed_d = max(1.0, float(bed_size[0])), max(1.0, float(bed_size[1]))
+
+    img = np.full((height, width, 3), (24, 27, 34), dtype=np.uint8)
+    margin = 36.0
+    scale = min((width - 2 * margin) / bed_w, (height - 2 * margin) / bed_d)
+    ox = 0.5 * (width - bed_w * scale)
+    oy = 0.5 * (height + bed_d * scale)
+
+    def to_px(wx: float, wy: float) -> tuple[float, float]:
+        return (ox + wx * scale, oy - wy * scale)
+
+    # Subtle 20mm grid
+    grid_col = (40, 46, 56)
+    gx = 0.0
+    while gx <= bed_w + 1e-6:
+        p0 = to_px(gx, 0.0)
+        p1 = to_px(gx, bed_d)
+        _draw_line(img, p0[0], p0[1], p1[0], p1[1], grid_col)
+        gx += 20.0
+    gy = 0.0
+    while gy <= bed_d + 1e-6:
+        p0 = to_px(0.0, gy)
+        p1 = to_px(bed_w, gy)
+        _draw_line(img, p0[0], p0[1], p1[0], p1[1], grid_col)
+        gy += 20.0
+
+    # Bed outline
+    border_col = (95, 110, 130)
+    corners = [to_px(0.0, 0.0), to_px(bed_w, 0.0), to_px(bed_w, bed_d), to_px(0.0, bed_d)]
+    for i in range(4):
+        c0, c1 = corners[i], corners[(i + 1) % 4]
+        _draw_line(img, c0[0], c0[1], c1[0], c1[1], border_col)
+
+    travel_segs = 0
+    extrude_segs = 0
+    if show_travels:
+        for sx0, sy0, sx1, sy1, is_ext, _t in chosen["segments"]:
+            if not is_ext:
+                travel_segs += 1
+                p0 = to_px(sx0, sy0)
+                p1 = to_px(sx1, sy1)
+                _draw_line(img, p0[0], p0[1], p1[0], p1[1], (75, 85, 98))
+    else:
+        travel_segs = sum(1 for s in chosen["segments"] if not s[4])
+
+    for sx0, sy0, sx1, sy1, is_ext, seg_type in chosen["segments"]:
+        if is_ext:
+            extrude_segs += 1
+            p0 = to_px(sx0, sy0)
+            p1 = to_px(sx1, sy1)
+            _draw_line(img, p0[0], p0[1], p1[0], p1[1], _feature_color(seg_type))
+
+    _draw_text_pill(
+        img,
+        min(width // 2, 130),
+        18,
+        f"L{sel_idx + 1}/{len(layers)} Z:{chosen['z_mm']:.2f}",
+        fg=(240, 245, 255),
+        bg=(34, 40, 52),
+        scale=2,
+    )
+
+    png_bytes = encode_png_rgb(img)
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(png_bytes)
+
+    return {
+        "width": width,
+        "height": height,
+        "png_bytes": png_bytes,
+        "base64": base64.b64encode(png_bytes).decode("ascii"),
+        "output_path": str(output_path) if output_path else None,
+        "layer_index": sel_idx,
+        "total_layers": len(layers),
+        "z_mm": round(float(chosen["z_mm"]), 4),
+        "extrusion_segments": extrude_segs,
+        "travel_segments": travel_segs,
+        "types_present": sorted(chosen["types"]),
     }
